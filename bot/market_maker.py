@@ -31,6 +31,7 @@ console = Console()
 PRICE_MIN = 0.001
 PRICE_MAX = 0.999
 PRICE_TICK = 0.001
+MIN_ORDER_NOTIONAL_USDH = 10.0
 
 
 def round_tick(px: float) -> float:
@@ -60,6 +61,7 @@ class OutcomeMM:
 
 def fetch_book(base_url: str, coin: str) -> tuple[float | None, float | None]:
     r = httpx.post(f"{base_url}/info", json={"type": "l2Book", "coin": coin}, timeout=5.0)
+    r.raise_for_status()
     levels = r.json().get("levels", [[], []])
     bid = float(levels[0][0]["px"]) if levels[0] else None
     ask = float(levels[1][0]["px"]) if levels[1] else None
@@ -73,7 +75,7 @@ def fair_from_book(bid: float | None, ask: float | None) -> float | None:
         return min(PRICE_MAX, bid + PRICE_TICK)
     if ask is not None:
         return max(PRICE_MIN, ask - PRICE_TICK)
-    return 0.5
+    return None
 
 
 def position_for(base_url: str, address: str, balance_coin: str) -> float:
@@ -84,10 +86,29 @@ def position_for(base_url: str, address: str, balance_coin: str) -> float:
         json={"type": "spotClearinghouseState", "user": address},
         timeout=5.0,
     )
+    r.raise_for_status()
     for b in r.json().get("balances", []):
         if b["coin"] == balance_coin:
             return float(b["total"])
     return 0.0
+
+
+def fetch_open_oids(base_url: str, address: str) -> set[int] | None:
+    """Return currently resting order IDs for `address`, or None on transient RPC errors."""
+    try:
+        r = httpx.post(
+            f"{base_url}/info",
+            json={"type": "openOrders", "user": address},
+            timeout=5.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list):
+            return None
+        return {int(o["oid"]) for o in data if isinstance(o, dict) and "oid" in o}
+    except Exception as e:
+        console.print(f"[red]openOrders err: {e}[/red]")
+        return None
 
 
 def safe_cancel(exchange: Exchange, coin: str, oid: int) -> None:
@@ -116,6 +137,8 @@ def replace_quote(
     if side_state.open_oid is not None:
         safe_cancel(exchange, side_state.coin, side_state.open_oid)
         side_state.open_oid = None
+        side_state.open_px = None
+        side_state.open_sz = None
 
     if target_sz <= 0:
         return
@@ -161,15 +184,31 @@ def quote_outcome(
     max_inventory: float,
     repost_threshold: float,
 ) -> None:
+    live_oids = fetch_open_oids(cfg.base_url, cfg.address)
+    if live_oids is not None:
+        for ss in state.sides.values():
+            if ss.open_oid is not None and ss.open_oid not in live_oids:
+                ss.open_oid = None
+                ss.open_px = None
+                ss.open_sz = None
+
     yes_coin = encode_coin(state.outcome_id, 0)
     no_coin = encode_coin(state.outcome_id, 1)
     yes_bid, yes_ask = fetch_book(cfg.base_url, yes_coin)
     no_bid, no_ask = fetch_book(cfg.base_url, no_coin)
 
-    fair_yes = fair_from_book(yes_bid, yes_ask)
-    fair_no_implied = (1.0 - fair_yes) if fair_yes is not None else None
+    fair_yes_book = fair_from_book(yes_bid, yes_ask)
     fair_no_book = fair_from_book(no_bid, no_ask)
-    fair_no = fair_no_book if fair_no_book is not None else fair_no_implied
+    fair_yes = (
+        fair_yes_book
+        if fair_yes_book is not None
+        else ((1.0 - fair_no_book) if fair_no_book is not None else None)
+    )
+    fair_no = (
+        fair_no_book
+        if fair_no_book is not None
+        else ((1.0 - fair_yes) if fair_yes is not None else None)
+    )
 
     yes_pos = position_for(cfg.base_url, cfg.address, encode_balance_coin(state.outcome_id, 0))
     no_pos = position_for(cfg.base_url, cfg.address, encode_balance_coin(state.outcome_id, 1))
@@ -200,6 +239,8 @@ def quote_outcome(
             sz_sell = 0
         elif my_pos < sz_sell:
             sz_sell = float(int(my_pos))
+            if sz_sell * ask_px < MIN_ORDER_NOTIONAL_USDH:
+                sz_sell = 0.0
 
         replace_quote(exchange, bid_state, bid_px, sz_buy, repost_threshold)
         replace_quote(exchange, ask_state, ask_px, sz_sell, repost_threshold)
