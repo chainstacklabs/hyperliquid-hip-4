@@ -226,8 +226,8 @@ def quote_outcome(
         bid_px = round_tick(fair - half_spread)
         ask_px = round_tick(fair + half_spread)
         # min notional ~$10 USDH; outcome size precision is integer on testnet
-        sz_buy = float(int(max(quote_notional, 11) / max(bid_px, 0.01)) + 1)
-        sz_sell = float(int(max(quote_notional, 11) / max(ask_px, 0.01)) + 1)
+        sz_buy = float(int(max(quote_notional, 11) / max(bid_px, PRICE_MIN)) + 1)
+        sz_sell = float(int(max(quote_notional, 11) / max(ask_px, PRICE_MIN)) + 1)
 
         bid_state = state.sides[(side, True)]
         ask_state = state.sides[(side, False)]

@@ -76,6 +76,31 @@ class TestHip4MarketMaker(unittest.TestCase):
         self.assertEqual(len(no_buys), 1)
         self.assertAlmostEqual(no_buys[0][3], 0.06, places=3)
 
+        # Boundary case: YES at 0.95 / 0.97 (fair 0.96 -> NO fair 0.04 -> NO bid 0.001)
+        # must size from actual bid_px (0.001) so notional >= $10 USDH.
+        ex_low = _FakeExchange()
+        st_low = mm.OutcomeMM(5915)
+        books_low = {"#59150": (0.95, 0.97), "#59151": (None, None)}
+        with (
+            mock.patch.object(mm, "fetch_open_oids", return_value=set()),
+            mock.patch.object(mm, "fetch_book", side_effect=lambda _u, c: books_low[c]),
+            mock.patch.object(mm, "position_for", return_value=0.0),
+        ):
+            mm.quote_outcome(
+                cfg,
+                info=mock.MagicMock(),
+                exchange=ex_low,
+                state=st_low,
+                half_spread=0.04,
+                quote_notional=12.0,
+                max_inventory=30.0,
+                repost_threshold=0.005,
+            )
+        no_low_buys = [o for o in ex_low.orders if o[0] == "#59151" and o[1] is True]
+        self.assertEqual(len(no_low_buys), 1)
+        self.assertAlmostEqual(no_low_buys[0][3], 0.001, places=3)
+        self.assertGreaterEqual(no_low_buys[0][2] * no_low_buys[0][3], mm.MIN_ORDER_NOTIONAL_USDH)
+
     def test_both_books_empty_skips_quoting(self) -> None:
         cfg = SimpleNamespace(base_url="http://127.0.0.1:8085", address="0x" + "1" * 40)
         ex = _FakeExchange()
